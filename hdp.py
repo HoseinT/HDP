@@ -60,6 +60,8 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
 from scipy.stats import nbinom
+from scipy.special import gammaln as _gammaln
+import numba
 
 
 # ---------------------------------------------------------------------------
@@ -97,50 +99,93 @@ def _make_A(s, occ):
     return A
 
 
-def _forward(obs, A, B, n):
-    T = len(obs)
-    alpha = np.empty((T, n))
+def _nbinom_pmf(obs, nr, p):
+    """Vectorized NegBin PMF via log-space gammaln; faster than scipy.stats.nbinom.pmf.
+
+    obs : (T,)   integer counts
+    nr  : (n,)   n * r  (= state * r)
+    p   : float  success probability
+
+    Returns (T, n) array clipped to >= 1e-300.
+
+    scipy convention: PMF(k; n, p) = C(k+n-1,k) * p^n * (1-p)^k
+    so log PMF = lgamma(k+n) - lgamma(k+1) - lgamma(n) + n*log(p) + k*log(1-p)
+    """
+    x  = obs[:, None].astype(np.float64)   # (T, 1)
+    nr = nr[None, :]                        # (1, n)
+    log_pmf = (_gammaln(x + nr)
+               - _gammaln(x + 1.0)
+               - _gammaln(nr)
+               + nr * np.log(p)
+               + x  * np.log1p(-p))
+    return np.maximum(np.exp(log_pmf), 1e-300)
+
+
+@numba.jit(nopython=True, cache=True)
+def _forward(B, A):
+    """Scaled forward pass.  B: (T,n), A: (n,n).  Returns (alpha, scales)."""
+    T, n = B.shape
+    alpha  = np.empty((T, n))
     scales = np.empty(T)
-    alpha[0] = np.ones(n) / n * B[0]
-    scales[0] = max(alpha[0].sum(), 1e-300)
-    alpha[0] /= scales[0]
+    alpha[0] = B[0] / n
+    s = alpha[0].sum()
+    if s < 1e-300:
+        s = 1e-300
+    scales[0] = s
+    alpha[0] /= s
     for t in range(1, T):
         alpha[t] = alpha[t - 1] @ A * B[t]
-        scales[t] = max(alpha[t].sum(), 1e-300)
-        alpha[t] /= scales[t]
+        s = alpha[t].sum()
+        if s < 1e-300:
+            s = 1e-300
+        scales[t] = s
+        alpha[t] /= s
     return alpha, scales
 
 
-def _backward(A, B, scales, n, T):
+@numba.jit(nopython=True, cache=True)
+def _backward(B, A, scales):
+    """Scaled backward pass.  B: (T,n), A: (n,n), scales: (T,).  Returns beta."""
+    T, n = B.shape
     beta = np.empty((T, n))
-    beta[-1] = 1.0
+    beta[T - 1] = 1.0
     for t in range(T - 2, -1, -1):
-        beta[t] = A @ (B[t + 1] * beta[t + 1])
-        beta[t] /= max(scales[t + 1], 1e-300)
+        s = scales[t + 1]
+        if s < 1e-300:
+            s = 1e-300
+        beta[t] = A @ (B[t + 1] * beta[t + 1]) / s
         b_max = beta[t].max()
         if b_max > 1e100:
             beta[t] /= b_max
     return beta
 
 
-def _compute_entropy(obs, C_max, r, p, A):
-    """HMM posterior entropy  H = −Σ γ_t(i) log γ_t(i)."""
+def _compute_entropy(obs, C_max, r, p, A, B=None):
+    """HMM posterior entropy  H = −Σ γ_t(i) log γ_t(i).
+
+    Pass B to reuse an already-computed emission matrix and skip nbinom_pmf.
+    """
     n = C_max
-    states = np.arange(1, n + 1)
-    B = np.maximum(nbinom.pmf(obs[:, None], n=states[None, :] * r, p=p), 1e-300)
-    alpha, scales = _forward(obs, A, B, n)
-    beta = _backward(A, B, scales, n, len(obs))
+    if B is None:
+        states = np.arange(1, n + 1, dtype=np.float64)
+        B = _nbinom_pmf(obs, states * r, p)
+    alpha, scales = _forward(B, A)
+    beta = _backward(B, A, scales)
     gamma = alpha * beta
     gamma /= np.maximum(gamma.sum(axis=1, keepdims=True), 1e-300)
     return float(-np.sum(gamma * np.log(np.maximum(gamma, 1e-300))))
 
 
-def _viterbi(obs, C_max, r, p, A):
-    """Viterbi decoding; returns copy-number path as int16 array."""
+def _viterbi(obs, C_max, r, p, A, B=None):
+    """Viterbi decoding; returns copy-number path as int16 array.
+
+    Pass B to reuse an already-computed emission matrix and skip nbinom_pmf.
+    """
     n = C_max
     T = len(obs)
-    states = np.arange(1, n + 1)
-    B = np.maximum(nbinom.pmf(obs[:, None], n=states[None, :] * r, p=p), 1e-300)
+    if B is None:
+        states = np.arange(1, n + 1, dtype=np.float64)
+        B = _nbinom_pmf(obs, states * r, p)
     log_A = np.log(np.maximum(A, 1e-300))
     log_B = np.log(B)
     delta = np.empty((T, n))
@@ -223,13 +268,13 @@ def _bw_rp_approx(obs, C_max, r_init, p_init, n_iter=EM_ITER, tol=EM_TOL):
     ll_prev = ll = -np.inf
 
     for _ in range(n_iter):
-        B = np.maximum(nbinom.pmf(obs[:, None], n=states[None, :] * r, p=p), 1e-300)
-        alpha, scales = _forward(obs, A, B, n)
+        B = _nbinom_pmf(obs, states * r, p)
+        alpha, scales = _forward(B, A)
         ll = float(np.log(scales).sum())
         if abs(ll - ll_prev) < tol:
             break
         ll_prev = ll
-        beta = _backward(A, B, scales, n, T)
+        beta = _backward(B, A, scales)
         gamma = alpha * beta
         gamma /= np.maximum(gamma.sum(axis=1, keepdims=True), 1e-300)
         hard = gamma.argmax(axis=1)
@@ -264,13 +309,13 @@ def _bw_r_fixed_p(obs, C_max, r_init, p_fixed, n_iter=EM_ITER, tol=EM_TOL):
     ll_prev = ll = -np.inf
 
     for _ in range(n_iter):
-        B = np.maximum(nbinom.pmf(obs[:, None], n=states[None, :] * r, p=p), 1e-300)
-        alpha, scales = _forward(obs, A, B, n)
+        B = _nbinom_pmf(obs, states * r, p)
+        alpha, scales = _forward(B, A)
         ll = float(np.log(scales).sum())
         if abs(ll - ll_prev) < tol:
             break
         ll_prev = ll
-        beta = _backward(A, B, scales, n, T)
+        beta = _backward(B, A, scales)
         gamma = alpha * beta
         gamma /= np.maximum(gamma.sum(axis=1, keepdims=True), 1e-300)
         hard = gamma.argmax(axis=1)
@@ -288,7 +333,9 @@ def _bw_r_fixed_p(obs, C_max, r_init, p_fixed, n_iter=EM_ITER, tol=EM_TOL):
 def _bw_adaptive_fixed_p(obs, C_max, r, p_fixed, n_iter=EM_ITER, tol=EM_TOL):
     """Phase-2 BW: adaptive leave-distribution transitions, r and p fixed.
 
-    Returns (A_final, ll_final, s_final).
+    Returns (A_final, ll_final, s_final, B_final) — B_final is the emission
+    matrix from the last iteration, cached so callers can reuse it for entropy
+    and Viterbi without recomputing nbinom_pmf.
     """
     n = C_max
     T = len(obs)
@@ -298,12 +345,13 @@ def _bw_adaptive_fixed_p(obs, C_max, r, p_fixed, n_iter=EM_ITER, tol=EM_TOL):
     s = 0.01
     A = _make_A(s, occ)
     ll_prev = ll = -np.inf
+    B = None
 
     for _ in range(n_iter):
-        B = np.maximum(nbinom.pmf(obs[:, None], n=states[None, :] * r, p=p), 1e-300)
-        alpha, scales = _forward(obs, A, B, n)
+        B = _nbinom_pmf(obs, states * r, p)
+        alpha, scales = _forward(B, A)
         ll = float(np.log(scales).sum())
-        beta = _backward(A, B, scales, n, T)
+        beta = _backward(B, A, scales)
         gamma = alpha * beta
         gamma /= np.maximum(gamma.sum(axis=1, keepdims=True), 1e-300)
         occ = gamma.mean(axis=0) + 1.0 / (T * n)
@@ -315,7 +363,7 @@ def _bw_adaptive_fixed_p(obs, C_max, r, p_fixed, n_iter=EM_ITER, tol=EM_TOL):
             break
         ll_prev = ll
 
-    return A, ll, float(s)
+    return A, ll, float(s), B
 
 
 # ---------------------------------------------------------------------------
@@ -428,10 +476,10 @@ def _worker_candidate(args):
     Returns (cell_idx, cand_idx, r_final, ll, entropy, viterbi_path).
     """
     cell_idx, cand_idx, obs, r_init, p_refined, C_max = args
-    r_final, _ = _bw_r_fixed_p(obs, C_max, r_init, p_refined)
-    A, ll, _s  = _bw_adaptive_fixed_p(obs, C_max, r_final, p_refined)
-    en  = _compute_entropy(obs, C_max, r_final, p_refined, A)
-    vit = _viterbi(obs, C_max, r_final, p_refined, A)
+    r_final, _      = _bw_r_fixed_p(obs, C_max, r_init, p_refined)
+    A, ll, _s, B    = _bw_adaptive_fixed_p(obs, C_max, r_final, p_refined)
+    en  = _compute_entropy(obs, C_max, r_final, p_refined, A, B=B)
+    vit = _viterbi(obs, C_max, r_final, p_refined, A, B=B)
     return cell_idx, cand_idx, float(r_final), float(ll), float(en), vit
 
 
